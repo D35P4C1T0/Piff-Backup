@@ -3,6 +3,7 @@ package com.d35p4c1t0.piffbackup.scheduling
 import android.content.Context
 import androidx.work.*
 import com.d35p4c1t0.piffbackup.PiffBackupApp
+import com.d35p4c1t0.piffbackup.data.PendingJobStatusValue
 import com.d35p4c1t0.piffbackup.onboarding.OnboardingRequest
 import java.util.concurrent.TimeUnit
 
@@ -17,7 +18,16 @@ class ScheduledBackupWorker(context: Context, params: WorkerParameters) : Corout
         if (!profile.setupCompleted) return Result.success()
         if (app.database.dao().activeOperations().isNotEmpty()) return Result.success()
         when (val result = app.incrementalBackupCoordinator.discover(profileId)) {
-            is BackupDiscoveryResult.Ready -> enqueue(app, result.pending.job.id)
+            is BackupDiscoveryResult.Ready -> {
+                val job = result.pending.job
+                if (job.status != PendingJobStatusValue.PAUSED) {
+                    if (job.status != PendingJobStatusValue.RUNNING) {
+                        app.backupExecutor.clearStop(job.id)
+                        app.durableBackupStore.markQueued(job.id)
+                    }
+                    enqueue(app, job.id)
+                }
+            }
             BackupDiscoveryResult.UpToDate -> Unit
             BackupDiscoveryResult.RequiresReconciliation -> {
                 // A reset needs a reviewed foreground reconciliation, never silent size-only adoption.

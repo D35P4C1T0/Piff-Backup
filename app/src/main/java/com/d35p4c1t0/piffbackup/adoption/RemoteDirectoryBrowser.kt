@@ -39,22 +39,32 @@ class NativeRemoteDirectoryBrowser(
     @Volatile
     private var running: RunningNativeProcess? = null
 
-    override fun listTopLevel(connection: OnboardingConnection): List<RemoteDirectory> =
-        listWithConnection(
+    override fun listTopLevel(connection: OnboardingConnection): List<RemoteDirectory> {
+        val restricted = connection.endpoint.provider == com.d35p4c1t0.piffbackup.transport.RsyncTargetProvider.HETZNER
+        return listWithConnection(
             username = connection.endpoint.username,
             hostname = connection.endpoint.hostname,
             port = connection.endpoint.port,
             profileId = connection.enrollmentId,
             credentialReference = connection.credentialReference,
             parent = null,
-        ) { output -> RemoteDirectoryListParser.parseTopLevel(output, connection.endpoint.provider == com.d35p4c1t0.piffbackup.transport.RsyncTargetProvider.HETZNER) }
+            parseLine = { line -> RemoteDirectoryListParser.parseTopLevelLine(line, restricted) },
+            sort = { entries -> entries.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name }) },
+        )
+    }
 
     override fun list(profile: StorageBoxProfileEntity, parent: RemoteRelativePath): List<RemoteDirectory> =
-        listEntries(profile, parent).filter { it.isDirectory }
+        listProfileEntries(profile, parent, directoriesOnly = true)
 
     override fun listEntries(
         profile: StorageBoxProfileEntity,
         parent: RemoteRelativePath,
+    ): List<RemoteDirectory> = listProfileEntries(profile, parent, directoriesOnly = false)
+
+    private fun listProfileEntries(
+        profile: StorageBoxProfileEntity,
+        parent: RemoteRelativePath,
+        directoriesOnly: Boolean,
     ): List<RemoteDirectory> {
         require(profile.setupCompleted) { "Storage Box setup is incomplete" }
         require(RemoteRelativePath.create(profile.remoteBasePath).isSameOrAncestorOf(parent)) {
@@ -72,7 +82,13 @@ class NativeRemoteDirectoryBrowser(
                 "Credential reference is missing"
             },
             parent = parent,
-        ) { output -> RemoteDirectoryListParser.parseEntries(parent, output) }
+            parseLine = { line -> RemoteDirectoryListParser.parseEntryLine(parent, line, directoriesOnly) },
+            sort = { entries ->
+                entries.sortedWith(
+                    compareByDescending<RemoteDirectory> { it.isDirectory }.thenBy { it.name.lowercase() },
+                )
+            },
+        )
     }
 
     private fun listWithConnection(
@@ -82,7 +98,8 @@ class NativeRemoteDirectoryBrowser(
         profileId: String,
         credentialReference: String,
         parent: RemoteRelativePath?,
-        parse: (String) -> List<RemoteDirectory>,
+        parseLine: (String) -> RemoteDirectory?,
+        sort: (List<RemoteDirectory>) -> List<RemoteDirectory>,
     ): List<RemoteDirectory> = credentials.withPrivateKey(credentialReference) { privateKey ->
             val ssh = StrictSshConfig(
                 username = username,
@@ -91,6 +108,7 @@ class NativeRemoteDirectoryBrowser(
                 identityFile = privateKey,
                 sshHomeDirectory = knownHosts.homeDirectory(profileId),
             )
+            val parser = RemoteDirectoryStreamParser(parseLine)
             val process = runner.start(
                 command = if (parent == null) {
                     RemoteDirectoryListCommand.buildTopLevel(
@@ -108,6 +126,7 @@ class NativeRemoteDirectoryBrowser(
                 },
                 workingDirectory = ssh.sshHomeDirectory,
                 environment = StrictSshCommand.environment(ssh) + mapOf("LC_ALL" to "C"),
+                onStdoutChunk = parser::accept,
             )
             running = process
             val result = try {
@@ -118,8 +137,7 @@ class NativeRemoteDirectoryBrowser(
             require(!result.timedOut && !result.cancelled && result.exitCode == 0) {
                 "Remote folder listing failed"
             }
-            require(!result.stdoutTruncated) { "Remote folder listing was too large" }
-            parse(result.stdout)
+            sort(parser.finish())
         }
 
     override fun cancel() {
@@ -168,47 +186,104 @@ object RemoteDirectoryListParser {
         "^d.{9}\\s+[0-9][0-9,]*\\s+[0-9]{4}/[0-9]{2}/[0-9]{2}\\s+" +
             "[0-9]{2}:[0-9]{2}:[0-9]{2} (.*)\\r?$",
     )
+    private val entryRecord = Regex(
+        "^([d-]).{9}\\s+[0-9][0-9,]*\\s+[0-9]{4}/[0-9]{2}/[0-9]{2}\\s+" +
+            "[0-9]{2}:[0-9]{2}:[0-9]{2} (.*)\\r?$",
+    )
 
     fun parse(parent: RemoteRelativePath, output: String): List<RemoteDirectory> =
-        records(output)
-            .map { name ->
-                val path = RemoteRelativePath.create("${parent.value}/$name")
-                RemoteDirectory(name, path.value)
-            }
+        output.lineSequence()
+            .mapNotNull { line -> parseEntryLine(parent, line, directoriesOnly = true) }
             .distinctBy { it.relativePath }
             .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
             .toList()
 
-    fun parseTopLevel(output: String, restricted: Boolean = true): List<RemoteDirectory> = records(output)
-        .mapNotNull { name ->
-            val path = RemoteRelativePath.create(name)
-            path.takeIf { !restricted || isValidStorageBoxBackupRoot(it) }?.let { RemoteDirectory(name, it.value) }
-        }
-        .distinctBy { it.relativePath }
-        .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
-        .toList()
+    fun parseTopLevel(output: String, restricted: Boolean = true): List<RemoteDirectory> =
+        output.lineSequence()
+            .mapNotNull { line -> parseTopLevelLine(line, restricted) }
+            .distinctBy { it.relativePath }
+            .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+            .toList()
 
-    fun parseEntries(parent: RemoteRelativePath, output: String): List<RemoteDirectory> {
-        val pattern = Regex("^([d-]).{9}\\s+[0-9][0-9,]*\\s+[0-9]{4}/[0-9]{2}/[0-9]{2}\\s+[0-9]{2}:[0-9]{2}:[0-9]{2} (.*)\\r?$")
-        return output.lineSequence().mapNotNull { line ->
-            val match = pattern.matchEntire(line) ?: return@mapNotNull null
-            val name = match.groupValues[2].removeSuffix("/")
-            if (!isSafeChildName(name)) return@mapNotNull null
-            RemoteDirectory(name, RemoteRelativePath.create("${parent.value}/$name").value, match.groupValues[1] == "d")
-        }.distinctBy { it.relativePath }.sortedWith(compareByDescending<RemoteDirectory> { it.isDirectory }.thenBy { it.name.lowercase() }).toList()
+    fun parseEntries(parent: RemoteRelativePath, output: String): List<RemoteDirectory> =
+        output.lineSequence()
+            .mapNotNull { line -> parseEntryLine(parent, line, directoriesOnly = false) }
+            .distinctBy { it.relativePath }
+            .sortedWith(compareByDescending<RemoteDirectory> { it.isDirectory }.thenBy { it.name.lowercase() })
+            .toList()
+
+    internal fun parseTopLevelLine(line: String, restricted: Boolean = true): RemoteDirectory? {
+        val match = record.matchEntire(line) ?: return null
+        val name = match.groupValues[1].removeSuffix("/")
+        if (!isSafeChildName(name)) return null
+        val path = RemoteRelativePath.create(name)
+        return path.takeIf { !restricted || isValidStorageBoxBackupRoot(it) }?.let { RemoteDirectory(name, it.value) }
     }
 
-    private fun records(output: String): Sequence<String> = output.lineSequence()
-            .mapNotNull { line ->
-                val match = record.matchEntire(line) ?: return@mapNotNull null
-                val name = match.groupValues[1].removeSuffix("/")
-                if (!isSafeChildName(name)) return@mapNotNull null
-                name
-            }
+    internal fun parseEntryLine(
+        parent: RemoteRelativePath,
+        line: String,
+        directoriesOnly: Boolean = false,
+    ): RemoteDirectory? {
+        val match = entryRecord.matchEntire(line) ?: return null
+        val isDirectory = match.groupValues[1] == "d"
+        if (directoriesOnly && !isDirectory) return null
+        val name = match.groupValues[2].removeSuffix("/")
+        if (!isSafeChildName(name)) return null
+        return RemoteDirectory(name, RemoteRelativePath.create("${parent.value}/$name").value, isDirectory)
+    }
 
     private fun isSafeChildName(value: String): Boolean =
         value.isNotEmpty() && value != "." && value != ".." && '/' !in value && '\u0000' !in value &&
             '\r' !in value && '\n' !in value
+}
+
+internal class RemoteDirectoryStreamParser(
+    private val parseLine: (String) -> RemoteDirectory?,
+    private val maxEntries: Int = MAX_ENTRIES,
+) {
+    private val pending = StringBuilder()
+    private val entries = LinkedHashMap<String, RemoteDirectory>()
+    private var overflowed = false
+
+    @Synchronized
+    fun accept(chunk: String) {
+        if (overflowed) return
+        for (character in chunk) {
+            if (character == '\r' || character == '\n') {
+                parsePending()
+                if (overflowed) return
+            } else if (pending.length < MAX_LINE_LENGTH) {
+                pending.append(character)
+            }
+        }
+    }
+
+    @Synchronized
+    fun finish(): List<RemoteDirectory> {
+        if (!overflowed) parsePending()
+        require(!overflowed) { "Remote folder listing was too large" }
+        return entries.values.toList()
+    }
+
+    private fun parsePending() {
+        if (pending.isEmpty()) return
+        val line = pending.toString()
+        pending.setLength(0)
+        val entry = parseLine(line) ?: return
+        if (entry.relativePath !in entries) {
+            if (entries.size >= maxEntries) {
+                overflowed = true
+                return
+            }
+            entries[entry.relativePath] = entry
+        }
+    }
+
+    private companion object {
+        const val MAX_LINE_LENGTH = 8 * 1024
+        const val MAX_ENTRIES = 50_000
+    }
 }
 
 private val browserCancellationExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()

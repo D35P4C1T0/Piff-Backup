@@ -3,6 +3,7 @@ package com.d35p4c1t0.piffbackup.adoption
 import com.d35p4c1t0.piffbackup.data.FolderMappingEntity
 import com.d35p4c1t0.piffbackup.data.MappingModeValue
 import com.d35p4c1t0.piffbackup.media.IncrementalFileListStore
+import com.d35p4c1t0.piffbackup.media.MediaAccessScope
 import com.d35p4c1t0.piffbackup.media.MediaGenerationWindow
 import com.d35p4c1t0.piffbackup.media.MediaKind
 import com.d35p4c1t0.piffbackup.media.MediaStoreRow
@@ -46,6 +47,23 @@ class InitialFileListPlannerTest {
         assertEquals(1L, result[0].itemCount)
         assertEquals(2L, result[1].itemCount)
         assertTrue(result.all { it.file.isFile })
+    }
+
+    @Test
+    fun `rejects incomplete media access before freezing file lists`() {
+        val volume = Files.createTempDirectory("piffbackup-adoption-volume").toFile()
+        val lists = Files.createTempDirectory("piffbackup-adoption-lists").toFile()
+        val camera = File(volume, "DCIM/Camera").apply { mkdirs() }
+        val planner = InitialFileListPlanner(FakeSource(emptyList()), IncrementalFileListStore(lists), volume)
+
+        val result = runCatching {
+            planner.plan(
+                MediaStoreSnapshot("external_primary", "v1", 5L, accessScope = MediaAccessScope.NONE),
+                listOf(entity("camera", camera, "Backups/Camera", MappingModeValue.MEDIA_FAST)),
+            )
+        }
+
+        assertTrue(result.exceptionOrNull() is SecurityException)
     }
 
     private fun entity(id: String, local: File, remote: String, mode: String) = FolderMappingEntity(

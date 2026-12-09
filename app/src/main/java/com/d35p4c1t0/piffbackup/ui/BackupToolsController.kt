@@ -22,11 +22,30 @@ class BackupToolsController(private val activity: AppCompatActivity, private val
     private var restoreFile = false
     private var restoreArchive = false
     private val restorePicker = activity.registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null) background {
+        val path = restorePath
+        val singleFile = restoreFile
+        val archive = restoreArchive
+        restorePath = null
+        restoreFile = false
+        restoreArchive = false
+        if (uri != null && path != null) background {
             val selection = app.treeSelectionResolver.resolve(uri)
-            val operation = app.remoteOperations.prepareRestore(requireNotNull(restorePath), File(selection.canonicalPath), restoreFile, restoreArchive)
+            val operation = app.remoteOperations.prepareRestore(path, File(selection.canonicalPath), singleFile, archive)
             onMain { schedule(operation.id) }
         }
+    }
+
+    fun saveState(outState: android.os.Bundle) {
+        restorePath?.let { outState.putString(STATE_RESTORE_PATH, it) }
+        outState.putBoolean(STATE_RESTORE_FILE, restoreFile)
+        outState.putBoolean(STATE_RESTORE_ARCHIVE, restoreArchive)
+    }
+
+    fun restoreState(savedInstanceState: android.os.Bundle?) {
+        savedInstanceState ?: return
+        restorePath = savedInstanceState.getString(STATE_RESTORE_PATH)
+        restoreFile = savedInstanceState.getBoolean(STATE_RESTORE_FILE, false)
+        restoreArchive = savedInstanceState.getBoolean(STATE_RESTORE_ARCHIVE, false)
     }
     private val exportPicker = activity.registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri != null) background {
@@ -294,4 +313,10 @@ class BackupToolsController(private val activity: AppCompatActivity, private val
         }
     }
     private suspend fun onMain(block: () -> Unit) = withContext(Dispatchers.Main) { if (!activity.isDestroyed) block() }
+
+    private companion object {
+        const val STATE_RESTORE_PATH = "tools-restore-path"
+        const val STATE_RESTORE_FILE = "tools-restore-file"
+        const val STATE_RESTORE_ARCHIVE = "tools-restore-archive"
+    }
 }

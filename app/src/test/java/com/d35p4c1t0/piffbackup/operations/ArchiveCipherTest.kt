@@ -64,4 +64,63 @@ class ArchiveCipherTest {
             assertArrayEquals(selected,file.readBytes())
         } finally { file.delete() }
     }
+
+    @Test fun scopedMediaChangesIgnoreUnselectedFoldersAndCatchSelectedAdditions() {
+        val volume = Files.createTempDirectory("archive-media-scope").toFile()
+        try {
+            val camera = volume.resolve("DCIM/Camera").apply { mkdirs() }
+            val mapping = com.d35p4c1t0.piffbackup.media.MediaStoreMapping.create(
+                com.d35p4c1t0.piffbackup.backup.BackupMapping(
+                    com.d35p4c1t0.piffbackup.backup.CanonicalLocalRoot.create(camera.path, volume),
+                    com.d35p4c1t0.piffbackup.backup.RemoteRelativePath.create("Backups/Camera"),
+                ),
+                volume,
+            )
+            val before = com.d35p4c1t0.piffbackup.media.MediaStoreSnapshot("external_primary", "v1", 10L)
+            val policy = com.d35p4c1t0.piffbackup.backup.FileSelectionPolicy()
+            val unrelatedSource = object : com.d35p4c1t0.piffbackup.media.MediaStoreSource {
+                override fun snapshot(volumeName: String) =
+                    com.d35p4c1t0.piffbackup.media.MediaStoreSnapshot(volumeName, "v1", 11L)
+                override fun forEachChangedMedia(
+                    volumeName: String,
+                    window: com.d35p4c1t0.piffbackup.media.MediaGenerationWindow,
+                    consumer: (com.d35p4c1t0.piffbackup.media.MediaStoreRow) -> Unit,
+                ) {
+                    consumer(
+                        com.d35p4c1t0.piffbackup.media.MediaStoreRow(
+                            com.d35p4c1t0.piffbackup.media.MediaKind.IMAGE,
+                            "Pictures/Screenshots/",
+                            "screen.png",
+                            11L,
+                            11L,
+                            100L,
+                        ),
+                    )
+                }
+            }
+            assertFalse(EncryptedArchives.hasScopedMediaChanges(unrelatedSource, before, listOf(mapping), policy))
+
+            val selectedSource = object : com.d35p4c1t0.piffbackup.media.MediaStoreSource {
+                override fun snapshot(volumeName: String) =
+                    com.d35p4c1t0.piffbackup.media.MediaStoreSnapshot(volumeName, "v1", 11L)
+                override fun forEachChangedMedia(
+                    volumeName: String,
+                    window: com.d35p4c1t0.piffbackup.media.MediaGenerationWindow,
+                    consumer: (com.d35p4c1t0.piffbackup.media.MediaStoreRow) -> Unit,
+                ) {
+                    consumer(
+                        com.d35p4c1t0.piffbackup.media.MediaStoreRow(
+                            com.d35p4c1t0.piffbackup.media.MediaKind.IMAGE,
+                            "DCIM/Camera/",
+                            "new.jpg",
+                            11L,
+                            11L,
+                            100L,
+                        ),
+                    )
+                }
+            }
+            assertTrue(EncryptedArchives.hasScopedMediaChanges(selectedSource, before, listOf(mapping), policy))
+        } finally { volume.deleteRecursively() }
+    }
 }

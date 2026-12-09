@@ -173,7 +173,7 @@ class BackupExecutor(
                         result.exitKind == RsyncExitKind.CANCELLED || cancelledJob.get() == jobId -> {
                             RootExecutionOutcome.CANCELLED
                         }
-                        result.exitKind.retryable && initial.job.attempts < 2 -> RootExecutionOutcome.RETRYABLE_FAILURE
+                        result.exitKind.retryable && runningJob.job.attempts < 3 -> RootExecutionOutcome.RETRYABLE_FAILURE
                         else -> RootExecutionOutcome.PERMANENT_FAILURE
                     }
                     val updated = runBlocking {
@@ -229,6 +229,7 @@ class BackupExecutor(
             throw interrupted
         } catch (_: Exception) {
             val pending = runBlocking { durableBackup.pendingJob(jobId) }
+            val attempts = pending?.job?.attempts ?: (initial.job.attempts + 1)
             val activeRoot = pending?.roots?.firstOrNull { it.status == PendingRootStatusValue.RUNNING }
             if (activeRoot != null) {
                 runBlocking {
@@ -237,7 +238,7 @@ class BackupExecutor(
                         mappingId = activeRoot.folderMappingId,
                         outcome = if (cancelledJob.get() == jobId) {
                             RootExecutionOutcome.CANCELLED
-                        } else if (initial.job.attempts >= 2) {
+                        } else if (attempts >= 3) {
                             RootExecutionOutcome.PERMANENT_FAILURE
                         } else {
                             RootExecutionOutcome.RETRYABLE_FAILURE
@@ -250,7 +251,7 @@ class BackupExecutor(
                 }
             }
             val paused = cancelledJob.get() == jobId
-            if (!paused && initial.job.attempts >= 2 && activeRoot == null) runBlocking {
+            if (!paused && attempts >= 3 && activeRoot == null) runBlocking {
                 durableBackup.failJob(jobId, "EXECUTION_FAILED")
             }
             publish(
@@ -259,7 +260,7 @@ class BackupExecutor(
                 pending?.job?.let(::percentage) ?: 0,
                 reporter,
             )
-            if (paused) BackupExecutionResult.PAUSED else if (initial.job.attempts >= 2) BackupExecutionResult.FAILED else BackupExecutionResult.RETRY
+            if (paused) BackupExecutionResult.PAUSED else if (attempts >= 3) BackupExecutionResult.FAILED else BackupExecutionResult.RETRY
         }
     }
 

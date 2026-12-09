@@ -49,9 +49,11 @@ class EncryptedArchives(private val app: PiffBackupApp) {
         val mappings = app.configurationStore.mappings("primary").filter { it.enabled }
         require(mappings.isNotEmpty())
         val media = AndroidMediaStoreSource(app)
+        val volumeRoot = android.os.Environment.getExternalStorageDirectory()
+        val policy = app.backupPreferences.selection()
         val snapshot = media.snapshot("external_primary")
         val roots = InitialFileListPlanner(media, app.adoptionFileLists,
-            android.os.Environment.getExternalStorageDirectory(), app.allowedStorageRoots, app.backupPreferences::selection)
+            volumeRoot, app.allowedStorageRoots, { policy })
             .plan(snapshot, mappings)
         try {
             roots.forEach { root -> app.allFilesMetadataPlanner.writeSnapshotForFileList(mappings.single { it.id == root.entity.id }, root.file.path) }
@@ -75,7 +77,10 @@ class EncryptedArchives(private val app: PiffBackupApp) {
                 }
             }
             roots.forEach { root -> require(app.allFilesMetadataPlanner.matchesSnapshot(mappings.single { it.id == root.entity.id }, root.file.path)) { "Source changed while creating archive" } }
-            require(media.snapshot("external_primary") == snapshot) { "Media changed while creating archive" }
+            val mediaMappings = roots
+                .filter { it.entity.mode == com.d35p4c1t0.piffbackup.data.MappingModeValue.MEDIA_FAST }
+                .map { com.d35p4c1t0.piffbackup.media.MediaStoreMapping.create(it.mapping, volumeRoot) }
+            require(!hasScopedMediaChanges(media, snapshot, mediaMappings, policy)) { "Media changed while creating archive" }
             Files.move(temporary.toPath(), target.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
             return target
         } finally {
@@ -152,6 +157,36 @@ class EncryptedArchives(private val app: PiffBackupApp) {
         } finally { plaintext.delete() }
     }
     companion object {
+        internal fun hasScopedMediaChanges(
+            source: com.d35p4c1t0.piffbackup.media.MediaStoreSource,
+            before: com.d35p4c1t0.piffbackup.media.MediaStoreSnapshot,
+            mediaMappings: List<com.d35p4c1t0.piffbackup.media.MediaStoreMapping>,
+            selection: com.d35p4c1t0.piffbackup.backup.FileSelectionPolicy,
+        ): Boolean {
+            val after = source.snapshot(before.volumeName)
+            if (!after.stable ||
+                after.accessScope != com.d35p4c1t0.piffbackup.media.MediaAccessScope.FULL ||
+                after.version != before.version ||
+                after.generation < before.generation
+            ) {
+                return true
+            }
+            if (after.generation == before.generation || mediaMappings.isEmpty()) return false
+            val window = com.d35p4c1t0.piffbackup.media.MediaGenerationWindow(before.generation, after.generation)
+            var changed = false
+            source.forEachChangedMedia(before.volumeName, window) { row ->
+                if (changed || !row.changedWithin(window)) return@forEachChangedMedia
+                if (mediaMappings.any { mapping ->
+                        val relative = mapping.relativeFilePath(row)
+                        relative != null && selection.includes(relative.value)
+                    }
+                ) {
+                    changed = true
+                }
+            }
+            return changed
+        }
+
         fun extract(zip: File, destination: File) {
             require(destination.isDirectory && !Files.isSymbolicLink(destination.toPath()))
             val base = destination.canonicalFile.toPath()

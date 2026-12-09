@@ -155,6 +155,32 @@ class RoomDurabilityInstrumentedTest {
         assertEquals(null,fixture.store.checkpointForPlanning(PROFILE_ID,VOLUME))
     }
 
+    @Test fun replacingRemovedFolderWithNewIdSucceeds() = withFixture { fixture ->
+        val readded = fixture.mappingInputs().mapIndexed { index, mapping ->
+            mapping.copy(
+                id = "readded-$index",
+                mode = if (index == 0) MappingModeValue.ALL_FILES else mapping.mode,
+            )
+        }
+        val saved = fixture.configuration.replaceMappings(PROFILE_ID, readded)
+        assertEquals(listOf("readded-0", "readded-1"), saved.map { it.id })
+        assertEquals(MappingModeValue.ALL_FILES, saved.first().mode)
+    }
+
+    @Test fun pausingAndResettingJobClearsAttemptCounter() = withFixture { fixture ->
+        val pending = fixture.createPendingJob()
+        fixture.store.beginAttempt(pending.job.id)
+        fixture.store.beginAttempt(pending.job.id)
+        assertEquals(2, fixture.store.pendingJob(pending.job.id)?.job?.attempts)
+
+        fixture.store.markJobPaused(pending.job.id)
+        assertEquals(0, fixture.store.pendingJob(pending.job.id)?.job?.attempts)
+
+        fixture.store.beginAttempt(pending.job.id)
+        fixture.store.resetAttempts(pending.job.id)
+        assertEquals(0, fixture.store.pendingJob(pending.job.id)?.job?.attempts)
+    }
+
     private class Fixture(
         private val context: Context,
     ) {

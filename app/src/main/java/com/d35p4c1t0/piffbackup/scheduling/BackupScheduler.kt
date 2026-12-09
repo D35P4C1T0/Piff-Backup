@@ -24,8 +24,12 @@ class BackupScheduler(
     suspend fun schedule(jobId: String, uploadBytes: Long): Boolean {
         if (jobId.startsWith("operation-")) {
             (context.applicationContext as com.d35p4c1t0.piffbackup.PiffBackupApp).remoteOperations.clearStop(jobId)
-        } else executor.clearStop(jobId)
+        } else {
+            executor.clearStop(jobId)
+            durableBackup.resetAttempts(jobId)
+        }
         val scheduled = runCatching { if (Build.VERSION.SDK_INT >= 34) {
+            WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_WORK_NAME)
             val extras = PersistableBundle().apply { putString(JOB_ID_KEY, jobId) }
             val info = JobInfo.Builder(
                 NATIVE_JOB_ID,
@@ -72,9 +76,8 @@ class BackupScheduler(
         if (operation) app.remoteOperations.stop(jobId) else executor.requestStop(jobId, explicitPause = true)
         if (Build.VERSION.SDK_INT >= 34) {
             context.getSystemService(JobScheduler::class.java).cancel(NATIVE_JOB_ID)
-        } else {
-            WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_WORK_NAME)
         }
+        WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_WORK_NAME)
         if (operation) app.remoteOperations.pause(jobId) else {
             executor.awaitStopped()
             durableBackup.markInterrupted(jobId, paused = true)

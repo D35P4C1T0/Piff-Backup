@@ -108,6 +108,8 @@ class RemoteOperationExecutor(private val app: PiffBackupApp) {
             var compared = 0L
             var changed = 0L
             var stable = true
+            var verifySucceeded = true
+            var verifyCancelled = false
             val result = app.onboardingCredentials.withPrivateKey(requireNotNull(profile.encryptedCredentialRef)) { key ->
                 val ssh = StrictSshConfig(profile.username, profile.hostname, profile.port, key, home)
                 val command = if (operation.kind in setOf("RESTORE", "RESTORE_FILE")) {
@@ -162,30 +164,35 @@ class RemoteOperationExecutor(private val app: PiffBackupApp) {
                     running.set(process); if (stopped.get() == id) process.cancel()
                     try { process.await() } finally { running.compareAndSet(process,null) }
                 }
-                stable = verified.exitKind == RsyncExitKind.SUCCESS && verified.adoptionPreviewSummary?.itemsToUpload == 0L
+                verifyCancelled = verified.exitKind == RsyncExitKind.CANCELLED
+                verifySucceeded = verified.exitKind == RsyncExitKind.SUCCESS
                 changed = verified.adoptionPreviewSummary?.itemsToUpload ?: 0L
             }
             if (operation.kind == "ARCHIVE_RESTORE" && result?.exitKind == RsyncExitKind.SUCCESS && stopped.get() != id) {
                 app.encryptedArchives.restore(id, File(requireNotNull(operation.localDestination)))
             }
             if (operation.kind.startsWith("VERIFY")) changed = result?.adoptionPreviewSummary?.itemsToUpload ?: 0L
-            if (operation.kind.startsWith("VERIFY") && artifacts != null) {
+            if (operation.kind.startsWith("VERIFY") && artifacts != null &&
+                result?.exitKind == RsyncExitKind.SUCCESS && stopped.get() != id
+            ) {
                 val mapping = app.configurationStore.mappings(profile.id).single { it.id == operation.mappingId }
                 if (compared > 0) stable = app.allFilesMetadataPlanner.matchesSnapshot(mapping, artifacts!!.path)
             }
-            val paused = result?.exitKind == RsyncExitKind.CANCELLED || stopped.get() == id
-            val success = !paused && (result == null || result.exitKind == RsyncExitKind.SUCCESS) && changed == 0L && stable
-            val status = if (paused) "PAUSED" else if (success) "SUCCEEDED" else "FAILED"
-            val error = if (paused || success) null else if (!stable) "SOURCE_CHANGED"
-                else if (changed > 0L) "REMOTE_DIFFERENCES" else "REMOTE_OPERATION_FAILED"
-            dao.saveOperation(operation.copy(status = status, finishedAtEpochMillis = if (paused) null else System.currentTimeMillis(),
-                comparedFiles = compared, changedFiles = changed, errorCode = error))
-            if (success && operation.kind.startsWith("ARCHIVE")) app.encryptedArchives.staged(id).delete()
-            if (success && operation.kind.startsWith("VERIFY")) app.durableBackupStore.recordVerification(profile.id, operation.kind, operation.mappingId)
+            val outcome = classifyOutcome(
+                transferExit = result?.exitKind,
+                verifySucceeded = verifySucceeded,
+                verifyCancelled = verifyCancelled,
+                stopped = stopped.get() == id,
+                changed = changed,
+                sourceStable = stable,
+            )
+            dao.saveOperation(operation.copy(status = outcome.status, finishedAtEpochMillis = if (outcome.status == "PAUSED") null else System.currentTimeMillis(),
+                comparedFiles = compared, changedFiles = changed, errorCode = outcome.errorCode))
+            if (outcome.status == "SUCCEEDED" && operation.kind.startsWith("ARCHIVE")) app.encryptedArchives.staged(id).delete()
+            if (outcome.status == "SUCCEEDED" && operation.kind.startsWith("VERIFY")) app.durableBackupStore.recordVerification(profile.id, operation.kind, operation.mappingId)
             dao.pruneOperations(profile.id)
-            publish(id, if (paused) BackupProgressStatus.PAUSED else if (success) BackupProgressStatus.SUCCEEDED
-                else BackupProgressStatus.FAILED, if (success) 100 else 0, reporter)
-            if (paused) BackupExecutionResult.PAUSED else if (success) BackupExecutionResult.SUCCEEDED else BackupExecutionResult.FAILED
+            publish(id, outcome.progressStatus, if (outcome.status == "SUCCEEDED") 100 else 0, reporter)
+            outcome.executionResult
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (interrupted: InterruptedException) { throw interrupted }
         catch (failure: Exception) {
@@ -215,7 +222,45 @@ class RemoteOperationExecutor(private val app: PiffBackupApp) {
         count
     }
 
+    internal data class OperationOutcome(
+        val status: String,
+        val errorCode: String?,
+        val progressStatus: BackupProgressStatus,
+        val executionResult: BackupExecutionResult,
+    )
+
     companion object {
+        internal fun classifyOutcome(
+            transferExit: RsyncExitKind?,
+            verifySucceeded: Boolean,
+            verifyCancelled: Boolean,
+            stopped: Boolean,
+            changed: Long,
+            sourceStable: Boolean,
+        ): OperationOutcome {
+            val paused = transferExit == RsyncExitKind.CANCELLED || verifyCancelled || stopped
+            val success = !paused && (transferExit == null || transferExit == RsyncExitKind.SUCCESS) &&
+                verifySucceeded && changed == 0L && sourceStable
+            val status = if (paused) "PAUSED" else if (success) "SUCCEEDED" else "FAILED"
+            val errorCode = when {
+                paused || success -> null
+                !sourceStable -> "SOURCE_CHANGED"
+                changed > 0L -> "REMOTE_DIFFERENCES"
+                else -> "REMOTE_OPERATION_FAILED"
+            }
+            val progressStatus = when (status) {
+                "PAUSED" -> BackupProgressStatus.PAUSED
+                "SUCCEEDED" -> BackupProgressStatus.SUCCEEDED
+                else -> BackupProgressStatus.FAILED
+            }
+            val executionResult = when (status) {
+                "PAUSED" -> BackupExecutionResult.PAUSED
+                "SUCCEEDED" -> BackupExecutionResult.SUCCEEDED
+                else -> BackupExecutionResult.FAILED
+            }
+            return OperationOutcome(status, errorCode, progressStatus, executionResult)
+        }
+
         fun archiveCommand(rsync: File, client: File, ssh: StrictSshConfig,
             operation: RemoteOperationEntity, staged: File): RsyncCommand {
             val upload = operation.kind.endsWith("BACKUP")

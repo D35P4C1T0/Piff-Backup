@@ -164,6 +164,7 @@ class MainActivity : AppCompatActivity() {
         toolsController = com.d35p4c1t0.piffbackup.ui.BackupToolsController(this, app,
             { id -> selectActivePendingJob(id); schedulePendingBackup(id) },
             { loadExistingProfile(forceConnect = false) })
+        toolsController.restoreState(savedInstanceState)
         backupViewModel = androidx.lifecycle.ViewModelProvider(this)[com.d35p4c1t0.piffbackup.ui.BackupViewModel::class.java]
         restoreTransientUiState(savedInstanceState)
         configureResponsiveScaffold()
@@ -1679,6 +1680,7 @@ class MainActivity : AppCompatActivity() {
             outState.putString(STATE_NEW_REMOTE_NAME, binding.newRemoteFolderInput.text?.toString().orEmpty())
             outState.putBoolean(STATE_ALL_FILES_MODE, binding.allFilesMode.isChecked)
         }
+        toolsController.saveState(outState)
         super.onSaveInstanceState(outState)
     }
 

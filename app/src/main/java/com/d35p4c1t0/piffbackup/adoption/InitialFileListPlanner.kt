@@ -6,6 +6,7 @@ import com.d35p4c1t0.piffbackup.backup.RemoteRelativePath
 import com.d35p4c1t0.piffbackup.data.FolderMappingEntity
 import com.d35p4c1t0.piffbackup.data.MappingModeValue
 import com.d35p4c1t0.piffbackup.media.IncrementalFileListStore
+import com.d35p4c1t0.piffbackup.media.MediaAccessScope
 import com.d35p4c1t0.piffbackup.media.MediaGenerationWindow
 import com.d35p4c1t0.piffbackup.media.MediaStoreMapping
 import com.d35p4c1t0.piffbackup.media.MediaStoreSnapshot
@@ -42,6 +43,9 @@ class InitialFileListPlanner(
         mappings: List<FolderMappingEntity>,
     ): List<InitialRootFileList> {
         require(snapshot.stable) { "MediaStore snapshot is unstable" }
+        if (snapshot.accessScope != MediaAccessScope.FULL) {
+            throw SecurityException("Full media access is required")
+        }
         val accumulators = mappings.map { entity ->
             val mapping = BackupMapping(
                 localRoot = CanonicalLocalRoot.create(entity.canonicalLocalPath, allowedRoots),

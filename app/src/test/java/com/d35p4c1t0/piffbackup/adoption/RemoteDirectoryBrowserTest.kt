@@ -86,4 +86,49 @@ class RemoteDirectoryBrowserTest {
         assertEquals("u123456@u123456.your-storagebox.de:./", arguments.last())
         assertFalse(arguments.any { it == "--delete" || it.startsWith("--delete-") })
     }
+
+    @Test
+    fun `stream parser handles large listings split across chunks`() {
+        val parent = RemoteRelativePath.create("Backups/Camera")
+        val parser = RemoteDirectoryStreamParser({ line -> RemoteDirectoryListParser.parseEntryLine(parent, line) })
+        val totalEntries = 5_000
+        val listing = buildString {
+            for (index in 1..totalEntries) {
+                append("-rw-r--r--          4,096 2026/08/24 22:14:49 IMG_")
+                append(index.toString().padStart(5, '0'))
+                append("_long_filename_padding.jpg\n")
+            }
+        }
+        assertTrue(listing.toByteArray().size > 256 * 1024)
+
+        var offset = 0
+        while (offset < listing.length) {
+            val end = minOf(offset + 137, listing.length)
+            parser.accept(listing.substring(offset, end))
+            offset = end
+        }
+
+        val parsed = parser.finish()
+        assertEquals(totalEntries, parsed.size)
+        assertEquals("Backups/Camera/IMG_00001_long_filename_padding.jpg", parsed.first().relativePath)
+        assertEquals("Backups/Camera/IMG_05000_long_filename_padding.jpg", parsed.last().relativePath)
+    }
+
+    @Test
+    fun `stream parser rejects listings exceeding entry limit`() {
+        val parent = RemoteRelativePath.create("Backups/Camera")
+        val parser = RemoteDirectoryStreamParser(
+            parseLine = { line -> RemoteDirectoryListParser.parseEntryLine(parent, line) },
+            maxEntries = 2,
+        )
+        parser.accept(
+            listOf(
+                "-rw-r--r-- 1 2026/08/24 22:14:49 a.jpg",
+                "-rw-r--r-- 1 2026/08/24 22:14:49 b.jpg",
+                "-rw-r--r-- 1 2026/08/24 22:14:49 c.jpg",
+            ).joinToString("\n"),
+        )
+
+        assertTrue(runCatching { parser.finish() }.isFailure)
+    }
 }

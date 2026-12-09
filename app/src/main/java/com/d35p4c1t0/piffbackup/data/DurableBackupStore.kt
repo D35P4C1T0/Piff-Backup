@@ -277,6 +277,16 @@ class DurableBackupStore(
         }
     }
 
+    suspend fun resetAttempts(jobId: String) {
+        database.withWriteTransaction {
+            val job = dao.job(jobId) ?: return@withWriteTransaction
+            if (job.status in RUNNABLE_JOB_STATUSES && job.attempts != 0) {
+                dao.updateJob(job.copy(attempts = 0, updatedAtEpochMillis = checkedNow()))
+            }
+            Unit
+        }
+    }
+
     suspend fun markInterrupted(jobId: String, paused: Boolean) {
         database.withWriteTransaction {
             val job = dao.job(jobId) ?: return@withWriteTransaction
@@ -285,8 +295,11 @@ class DurableBackupStore(
             dao.rootWork(jobId).filter { it.status == PendingRootStatusValue.RUNNING }.forEach {
                 dao.updateRootWork(it.copy(status = PendingRootStatusValue.RETRYABLE, updatedAtEpochMillis = now))
             }
-            dao.updateJob(job.copy(status = if (paused) PendingJobStatusValue.PAUSED else PendingJobStatusValue.RETRYABLE,
-                updatedAtEpochMillis = now))
+            dao.updateJob(job.copy(
+                status = if (paused) PendingJobStatusValue.PAUSED else PendingJobStatusValue.RETRYABLE,
+                attempts = if (paused) 0 else job.attempts,
+                updatedAtEpochMillis = now,
+            ))
             Unit
         }
     }
@@ -412,12 +425,17 @@ class DurableBackupStore(
                 RootExecutionOutcome.PERMANENT_FAILURE -> PendingJobStatusValue.FAILED
                 RootExecutionOutcome.SUCCESS -> PendingJobStatusValue.RUNNING
             }
+            val attempts = when (outcome) {
+                RootExecutionOutcome.CANCELLED, RootExecutionOutcome.SUCCESS -> 0
+                RootExecutionOutcome.RETRYABLE_FAILURE, RootExecutionOutcome.PERMANENT_FAILURE -> job.attempts
+            }
             job.copy(
                 status = status,
                 completedFiles = aggregateFiles,
                 completedBytes = aggregateBytes,
                 updatedAtEpochMillis = now,
                 sanitizedErrorCode = updatedRoot.sanitizedErrorCode,
+                attempts = attempts,
             ).also { check(dao.updateJob(it) == 1) { "Job result update was lost" } }
         }
         DurablePendingJob(updatedJob, roots)
@@ -552,6 +570,7 @@ class DurableBackupStore(
         }
         val paused = job.copy(
             status = PendingJobStatusValue.PAUSED,
+            attempts = 0,
             updatedAtEpochMillis = checkedNow(),
         )
         check(dao.updateJob(paused) == 1) { "Pause update was lost" }

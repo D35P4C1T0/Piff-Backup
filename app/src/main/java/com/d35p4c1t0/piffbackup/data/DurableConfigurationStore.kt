@@ -89,13 +89,10 @@ class DurableConfigurationStore(
                 updatedAtEpochMillis = now,
             )
         }
-        if (entities.isEmpty()) {
-            dao.deleteMappings(profileId)
-        } else {
-            dao.upsertMappings(entities)
-            dao.deleteMappingsExcept(profileId, entities.map { it.id })
+        dao.deleteMappings(profileId)
+        if (entities.isNotEmpty()) {
+            dao.insertMappings(entities)
         }
-        entities.forEach { dao.deleteFolderHealth(it.id); dao.deleteLocalMetadata(it.id) }
         dao.saveHealth(BackupHealthEntity(profileId,null,null,null))
         val revisedProfile = profile.copy(
             configurationRevision = profile.configurationRevision.checkedIncrement(),
