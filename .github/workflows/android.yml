@@ -8,6 +8,11 @@ on:
       - "v*"
   pull_request:
   workflow_dispatch:
+    inputs:
+      version_name:
+        description: "Optional release version (e.g. 1.0.0-beta.4). Defaults to latest tag + short SHA."
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -109,8 +114,8 @@ jobs:
           path: app/build/reports/androidTests/connected/
 
   release:
-    name: Publish tagged release
-    if: startsWith(github.ref, 'refs/tags/')
+    name: Build and sign release APK
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     needs: [verify, device-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -118,42 +123,72 @@ jobs:
       contents: write
 
     steps:
-      - name: Check out tagged source
+      - name: Check out source
         uses: actions/checkout@v6
+        with:
+          fetch-tags: true
 
       - name: Validate tag and derive Android version
         shell: bash
+        env:
+          INPUT_VERSION_NAME: ${{ inputs.version_name || '' }}
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          if [[ ! "$version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-beta\.([0-9]+))?$ ]]; then
-            echo "Release tags must use vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-beta.NUMBER." >&2
-            exit 1
-          fi
 
-          major="${BASH_REMATCH[1]}"
-          minor="${BASH_REMATCH[2]}"
-          patch="${BASH_REMATCH[3]}"
-          beta="${BASH_REMATCH[5]:-}"
-          if (( 10#$major > 20 || 10#$minor > 99 || 10#$patch > 99 )); then
-            echo "Version exceeds Android version-code limits." >&2
-            exit 1
-          fi
+          compute_version_code() {
+            local raw="$1"
+            if [[ ! "$raw" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-beta\.([0-9]+))?$ ]]; then
+              return 1
+            fi
+            local major="${BASH_REMATCH[1]}"
+            local minor="${BASH_REMATCH[2]}"
+            local patch="${BASH_REMATCH[3]}"
+            local beta="${BASH_REMATCH[5]:-}"
+            if (( 10#$major > 20 || 10#$minor > 99 || 10#$patch > 99 )); then
+              return 1
+            fi
+            local code=$((10#$major * 100000000 + 10#$minor * 1000000 + 10#$patch * 1000))
+            if [[ -n "$beta" ]]; then
+              if (( 10#$beta < 1 || 10#$beta > 998 )); then
+                return 1
+              fi
+              code=$((code + 10#$beta))
+            else
+              code=$((code + 999))
+            fi
+            if (( code < 1 || code > 2100000000 )); then
+              return 1
+            fi
+            printf '%s' "$code"
+          }
 
-          version_code=$((10#$major * 100000000 + 10#$minor * 1000000 + 10#$patch * 1000))
-          if [[ -n "$beta" ]]; then
-            if (( 10#$beta < 1 || 10#$beta > 998 )); then
-              echo "Beta number must be between 1 and 998." >&2
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            if ! version_code="$(compute_version_code "$version")"; then
+              echo "Release tags must use vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-beta.NUMBER within Android version-code limits." >&2
               exit 1
             fi
-            version_code=$((version_code + 10#$beta))
+          elif [[ -n "$INPUT_VERSION_NAME" ]]; then
+            version="${INPUT_VERSION_NAME#v}"
+            if ! version_code="$(compute_version_code "$version")"; then
+              echo "Input version_name must use MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-beta.NUMBER within Android version-code limits." >&2
+              exit 1
+            fi
           else
-            version_code=$((version_code + 999))
-          fi
-
-          if (( version_code < 1 || version_code > 2100000000 )); then
-            echo "The derived Android version code is outside the valid range." >&2
-            exit 1
+            short_sha="${GITHUB_SHA:0:7}"
+            latest_tag="$(git -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname | head -n 1 || true)"
+            base_version="${latest_tag#v}"
+            if [[ -n "$base_version" ]] && base_code="$(compute_version_code "$base_version")"; then
+              version="${base_version}-ci.${short_sha}"
+              version_code=$((base_code + 1))
+            else
+              version="0.0.0-ci.${short_sha}"
+              version_code="${GITHUB_RUN_NUMBER:-1}"
+            fi
+            if (( version_code < 1 || version_code > 2100000000 )); then
+              echo "The derived Android version code is outside the valid range." >&2
+              exit 1
+            fi
           fi
 
           echo "PIFFBACKUP_VERSION_NAME=$version" >> "$GITHUB_ENV"
@@ -243,6 +278,7 @@ jobs:
           retention-days: 30
 
       - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
