@@ -14,6 +14,29 @@ import java.nio.file.Files
 
 class HetznerOnboardingCoordinatorTest {
     @Test
+    fun `failed destination verification and abandoned enrollment leave active host pin untouched`() = runBlocking {
+        val fixture = Fixture(DestinationVerification.DESTINATION_NOT_FOUND)
+        val active = fixture.profiles.entity(StorageBoxProfileInput(
+            id = "primary", username = ENDPOINT.username, hostname = ENDPOINT.hostname,
+            remoteBasePath = "Old", pinnedHostKey = PIN.persistedValue,
+            encryptedCredentialRef = "original", setupCompleted = true,
+        ))
+        fixture.profiles.current = active
+        val request = OnboardingRequest(endpoint = ENDPOINT, password = "secret".toCharArray())
+        assertTrue(fixture.coordinator.connect(request) is OnboardingResult.Connected)
+        val stagedId = requireNotNull(fixture.coordinator.pendingConnection()).enrollmentId
+        assertFalse(stagedId == active.id)
+        assertEquals(OnboardingResult.Failure(OnboardingErrorCode.DESTINATION_NOT_FOUND),
+            fixture.coordinator.selectDestination(TEST_REMOTE_BASE))
+        fixture.coordinator.discardPendingConnection()
+
+        assertEquals(listOf(stagedId, stagedId), fixture.hostWrites)
+        assertEquals(active, fixture.profiles.current)
+        assertTrue(fixture.profiles.saved.isEmpty())
+        assertEquals(null, fixture.coordinator.pendingConnection())
+    }
+
+    @Test
     fun `connection stays temporary until selected destination is verified`() = runBlocking {
         val fixture = Fixture(DestinationVerification.VERIFIED)
         val password = "secret".toCharArray()
@@ -103,11 +126,12 @@ class HetznerOnboardingCoordinatorTest {
         val installer = FakeInstaller()
         val verifier = FakeDestinationVerifier(destinationVerification)
         val progress = mutableListOf<OnboardingProgress>()
+        val hostWrites = mutableListOf<String>()
         val coordinator = HetznerOnboardingCoordinator(
             profiles = profiles,
             credentials = FakeCredentials(),
             passwordInstaller = installer,
-            knownHosts = KnownHostWriter { _, _, _ -> WORK_DIRECTORY },
+            knownHosts = KnownHostWriter { id, _, _ -> hostWrites += id; WORK_DIRECTORY },
             destinationVerifier = verifier,
         )
     }

@@ -1,6 +1,7 @@
 package com.d35p4c1t0.piffbackup
 
 import android.content.Context
+import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.d35p4c1t0.piffbackup.backup.BackupMapping
@@ -22,6 +23,7 @@ import com.d35p4c1t0.piffbackup.media.MediaStoreCheckpoint
 import com.d35p4c1t0.piffbackup.media.MediaStoreMapping
 import com.d35p4c1t0.piffbackup.media.MediaStoreSnapshot
 import com.d35p4c1t0.piffbackup.media.PlannedMediaTransfer
+import com.d35p4c1t0.piffbackup.scheduling.BackupScheduler
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -33,6 +35,101 @@ import java.io.File
 
 @RunWith(AndroidJUnit4::class)
 class RoomDurabilityInstrumentedTest {
+    @Test
+    fun manualBackupCanStartPauseAndResumeAfterReopen() = withFixture { fixture ->
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as PiffBackupApp
+        app.awaitReady()
+        // The system can dispatch immediately. Keep the synthetic job in the fixture DB
+        // so the app worker cannot perform a real transfer.
+        val pending = fixture.createPendingJob()
+        val paths = pending.roots.map { it.fileListPath }
+        val id = pending.job.id
+        val executor = app.backupExecutor
+        ActivityScenario.launch(MainActivity::class.java).use {
+            // Android 14+ requires a visible activity for a user-initiated transfer.
+            var scheduler = BackupScheduler(app, fixture.store, executor)
+            try {
+                assertTrue(scheduler.schedule(id, pending.job.totalBytes))
+                assertEquals(PendingJobStatusValue.QUEUED, fixture.store.pendingJob(id)?.job?.status)
+                scheduler.pause(id)
+                assertTrue(executor.wasExplicitlyPaused(id))
+                fixture.reopenDatabase()
+                scheduler = BackupScheduler(app, fixture.store, executor)
+                val recovered = fixture.store.recoverOnLaunch().single()
+                assertEquals(PendingJobStatusValue.PAUSED, recovered.job.status)
+                assertTrue(scheduler.schedule(id, recovered.job.totalBytes))
+                assertFalse(executor.wasExplicitlyPaused(id))
+                val resumed = requireNotNull(fixture.store.pendingJob(id))
+                assertEquals(PendingJobStatusValue.QUEUED, resumed.job.status)
+                assertEquals(paths, resumed.roots.map { root -> root.fileListPath })
+                assertTrue(paths.all { path -> File(path).isFile })
+                assertEquals(10L, fixture.store.checkpointForPlanning(PROFILE_ID, VOLUME)?.successfulGeneration)
+            } finally {
+                scheduler.pause(id)
+                executor.clearStop(id)
+            }
+        }
+    }
+
+    @Test
+    fun systemStopRetainsRetriesAndSuccessfulRootResetsBudgetForNextFolder() = withFixture { fixture ->
+        val store = fixture.store
+        val id = fixture.createPendingJob().job.id
+        store.beginAttempt(id)
+        store.markRootRunning(id, MAPPING_CAMERA)
+        store.markInterrupted(id, paused = false)
+        val stopped = requireNotNull(store.pendingJob(id))
+        assertEquals(PendingJobStatusValue.RETRYABLE, stopped.job.status)
+        assertEquals(1, stopped.job.attempts)
+        store.beginAttempt(id)
+        store.markRootRunning(id, MAPPING_CAMERA)
+        val retry = store.recordRootOutcome(id, MAPPING_CAMERA, RootExecutionOutcome.RETRYABLE_FAILURE,
+            0, 0, 30)
+        assertEquals(2, retry.job.attempts)
+        store.beginAttempt(id)
+        store.markRootRunning(id, MAPPING_CAMERA)
+        val next = store.recordRootOutcome(id, MAPPING_CAMERA, RootExecutionOutcome.SUCCESS,
+            2, 20, 0, uploadedFiles = 1, uploadedBytes = 7)
+        assertEquals(0, next.job.attempts)
+        store.markRootRunning(id, MAPPING_MOVIES)
+        store.recordRootOutcome(id, MAPPING_MOVIES, RootExecutionOutcome.SUCCESS,
+            1, 30, 0, uploadedFiles = 0, uploadedBytes = 0)
+        val history = store.history(PROFILE_ID).single()
+        assertEquals(3L, history.discoveredFiles)
+        assertEquals(1L, history.uploadedFiles)
+        assertEquals(7L, history.uploadedBytes)
+    }
+
+    @Test
+    fun successfulReconciliationRetiresOldFailureAndCleansOnlyItsArtifacts() = withFixture { fixture ->
+        val failed = fixture.createPendingJob()
+        fixture.store.failJob(failed.job.id, "EXECUTION_FAILED")
+        assertEquals(failed.job.id, fixture.store.latestProblemJob(PROFILE_ID)?.id)
+        fixture.store.completeInitialAdoption("recheck", PROFILE_ID, failed.job.configurationRevision,
+            MediaStoreCheckpoint(VOLUME, "v1", 25L), 1L, 3L, 0L, 0L)
+        fixture.reopenDatabase()
+        assertNull(fixture.store.latestProblemJob(PROFILE_ID))
+        assertEquals(1, fixture.store.cleanupSucceededJobs())
+        assertTrue(failed.roots.none { File(it.fileListPath).exists() })
+        assertTrue(fixture.work.resolve("unrelated.keep").isFile)
+        assertEquals(25L, fixture.store.checkpointForPlanning(PROFILE_ID, VOLUME)?.successfulGeneration)
+    }
+
+    @Test
+    fun staleCompletionCannotOverwriteANewerCheckpoint() = withFixture { fixture ->
+        val id = fixture.createPendingJob().job.id
+        val dao = fixture.database.dao()
+        val original = requireNotNull(dao.checkpoint(PROFILE_ID, VOLUME))
+        dao.upsertCheckpoint(original.copy(successfulGeneration = 30L))
+        for (mapping in listOf(MAPPING_CAMERA, MAPPING_MOVIES)) {
+            fixture.store.markRootRunning(id, mapping)
+            fixture.store.recordRootOutcome(id, mapping, RootExecutionOutcome.SUCCESS, 0, 0, 0)
+        }
+        assertEquals(PendingJobStatusValue.NEEDS_RECONCILIATION, fixture.store.pendingJob(id)?.job?.status)
+        assertEquals(30L, fixture.store.checkpointForPlanning(PROFILE_ID, VOLUME)?.successfulGeneration)
+        assertTrue(fixture.store.history(PROFILE_ID).isEmpty())
+    }
+
     @Test
     fun runningJobSurvivesDatabaseReopenAndBecomesRetryable() = withFixture { fixture ->
         val pending = fixture.createPendingJob()
@@ -90,6 +187,7 @@ class RoomDurabilityInstrumentedTest {
     @Test
     fun cancelledRootRetainsCheckpointAndPendingWindow() = withFixture { fixture ->
         val pending = fixture.createPendingJob()
+        fixture.store.beginAttempt(pending.job.id)
         fixture.store.markRootRunning(pending.job.id, MAPPING_CAMERA)
 
         val paused = fixture.store.recordRootOutcome(
@@ -103,6 +201,7 @@ class RoomDurabilityInstrumentedTest {
         )
 
         assertEquals(PendingJobStatusValue.PAUSED, paused.job.status)
+        assertEquals(0, paused.job.attempts)
         assertEquals(10L, fixture.store.checkpointForPlanning(PROFILE_ID, VOLUME)?.successfulGeneration)
         assertEquals(10L, paused.job.previousGeneration)
         assertEquals(20L, paused.job.targetGeneration)

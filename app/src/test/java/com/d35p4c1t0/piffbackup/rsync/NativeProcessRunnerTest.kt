@@ -12,6 +12,25 @@ class NativeProcessRunnerTest {
     private val workingDirectory = File(requireNotNull(System.getProperty("java.io.tmpdir")))
 
     @Test
+    fun `throwing progress observer cannot block pipe draining or hide the exit status`() {
+        var calls = 0
+        val result = NativeProcessRunner(captureLimitBytes = 32).start(
+            listOf("/usr/bin/head", "-c", "1048576", "/dev/zero"),
+            workingDirectory,
+            onStdoutChunk = {
+                calls++
+                if (calls == 1) error("observer disconnected")
+            },
+        ).await(timeoutMillis = 5_000)
+
+        assertTrue(calls > 1)
+        assertFalse(result.timedOut)
+        assertEquals(0, result.exitCode)
+        assertTrue(result.stdoutTruncated)
+        assertEquals(32, result.stdout.length)
+    }
+
+    @Test
     fun `captures stdout and stderr independently without shell interpolation`() {
         val marker = Files.createTempFile("piffbackup-marker", ".tmp").toFile().apply { delete() }
         val injectionShapedValue = "literal;touch ${marker.path}"

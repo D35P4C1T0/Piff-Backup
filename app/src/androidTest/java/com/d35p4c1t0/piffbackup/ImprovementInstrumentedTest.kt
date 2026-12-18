@@ -99,8 +99,16 @@ class ImprovementInstrumentedTest {
         androidx.test.core.app.ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             androidx.test.espresso.Espresso.onView(androidx.test.espresso.matcher.ViewMatchers.withId(R.id.start_setup_button))
                 .perform(androidx.test.espresso.action.ViewActions.click())
+            scenario.onActivity { activity ->
+                activity.findViewById<android.widget.EditText>(R.id.username_input).setText("u123456")
+                activity.findViewById<android.widget.EditText>(R.id.password_input).setText("temporary-secret")
+            }
             scenario.recreate()
             instrumentation.waitForIdleSync()
+            scenario.onActivity { activity ->
+                assertEquals("u123456", activity.findViewById<android.widget.EditText>(R.id.username_input).text.toString())
+                assertEquals("", activity.findViewById<android.widget.EditText>(R.id.password_input).text.toString())
+            }
             androidx.test.espresso.Espresso.onView(androidx.test.espresso.matcher.ViewMatchers.withId(R.id.provider_button))
                 .check(androidx.test.espresso.assertion.ViewAssertions.matches(androidx.test.espresso.matcher.ViewMatchers.isDisplayed()))
         }

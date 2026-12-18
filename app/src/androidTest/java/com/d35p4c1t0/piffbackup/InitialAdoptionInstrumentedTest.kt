@@ -43,6 +43,10 @@ import com.d35p4c1t0.piffbackup.rsync.RsyncExecutionResult
 import com.d35p4c1t0.piffbackup.rsync.RsyncExitKind
 import com.d35p4c1t0.piffbackup.rsync.RsyncProgress
 import com.d35p4c1t0.piffbackup.rsync.StrictSshConfig
+import com.d35p4c1t0.piffbackup.rsync.RsyncComparisonPolicy
+import com.d35p4c1t0.piffbackup.scheduling.BackupExecutionResult
+import com.d35p4c1t0.piffbackup.scheduling.BackupExecutor
+import com.d35p4c1t0.piffbackup.scheduling.BackupJobKind
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -178,6 +182,8 @@ class InitialAdoptionInstrumentedTest {
 
             val later = fixture.coordinator.preview(PROFILE_ID, fixture.mappingInputs)
                 as InitialAdoptionResult.Success
+            assertTrue(initial.value.roots.all { it.files.comparison == RsyncComparisonPolicy.INITIAL_SIZE_MATCH })
+            assertTrue(later.value.roots.all { it.files.comparison == RsyncComparisonPolicy.CONTENT })
             val prepared = fixture.coordinator.prepareDurableConfirmation(later.value.id)
                 as InitialAdoptionResult.Success
 
@@ -188,6 +194,73 @@ class InitialAdoptionInstrumentedTest {
             assertTrue(prepared.value.roots.single().let { File(it.fileListPath).isFile })
             assertEquals(null, fixture.coordinator.currentPreview())
             assertEquals(10L, fixture.store.checkpointForPlanning(PROFILE_ID, VOLUME)?.successfulGeneration)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun firstBackupWithNoReportedUploadsStillStagesNonemptyRoots() = withFixture { fixture ->
+        fixture.rsync.summary = AdoptionPreviewSummary(1, 0, 0)
+        val preview = fixture.preview()
+        assertEquals(0L, preview.summary.itemsToUpload)
+        val pending = fixture.prepare(preview.id)
+        assertTrue(BackupJobKind.isAdoption(pending.job.id))
+        assertEquals("z-camera", pending.roots.single().folderMappingId)
+        assertEquals(5L, pending.job.totalBytes)
+        assertEquals(pending, fixture.store.recoverOnLaunch().single())
+        assertEquals(null, fixture.store.checkpointForPlanning(PROFILE_ID, VOLUME))
+        assertEquals(null, fixture.rsync.lastTransferFile)
+    }
+
+    @Test
+    fun emptyFolderCanFinishWithoutStartingATransfer() = withFixture { fixture ->
+        val preview = fixture.coordinator.preview(PROFILE_ID, fixture.mappingInputs.takeLast(1))
+            as InitialAdoptionResult.Success
+        assertEquals(0L, preview.value.roots.single().files.itemCount)
+        assertTrue(fixture.coordinator.confirm(preview.value.id) is InitialAdoptionResult.Success)
+        assertEquals(null, fixture.rsync.lastTransferFile)
+        assertEquals(null, fixture.store.activeJob(PROFILE_ID))
+        assertEquals(10L, fixture.store.checkpointForPlanning(PROFILE_ID, VOLUME)?.successfulGeneration)
+    }
+
+    @Test
+    fun sameSizeEditAfterPreviewCannotBeConfirmedEvenWithOriginalTimestamp() = withFixture { fixture ->
+        val preview = fixture.preview()
+        val file = File(fixture.mappingInputs.first().canonicalLocalPath, "photo.jpg")
+        val modified = file.lastModified()
+        file.writeText("54321")
+        assertTrue(file.setLastModified(modified))
+        val rejected = InitialAdoptionResult.Failure(InitialAdoptionError.CONFIGURATION_CHANGED)
+        assertEquals(rejected, fixture.coordinator.prepareDurableConfirmation(preview.id))
+        assertEquals(rejected, fixture.coordinator.confirm(preview.id))
+        assertEquals(null, fixture.store.activeJob(PROFILE_ID))
+        assertEquals(null, fixture.store.checkpointForPlanning(PROFILE_ID, VOLUME))
+        assertEquals(null, fixture.rsync.lastTransferFile)
+    }
+
+    @Test
+    fun missingStagedListStopsAfterThreeAttemptsWithoutAdvancingCheckpoint() = withFixture { fixture ->
+        val pending = fixture.prepare(fixture.preview().id)
+        assertTrue(File(pending.roots.single().fileListPath).delete())
+        val executor = fixture.executor()
+        val id = pending.job.id
+        assertEquals(BackupExecutionResult.RETRY, executor.execute(id))
+        assertEquals(BackupExecutionResult.RETRY, executor.execute(id))
+        assertEquals(BackupExecutionResult.FAILED, executor.execute(id))
+        assertEquals(3, fixture.store.latestProblemJob(PROFILE_ID)?.attempts)
+        assertEquals(null, fixture.store.checkpointForPlanning(PROFILE_ID, VOLUME))
+        fixture.store.discardJob(id)
+        assertEquals(null, fixture.store.latestProblemJob(PROFILE_ID))
+        assertEquals(BackupExecutionResult.SUCCEEDED, executor.execute(id))
+        assertEquals(null, fixture.store.checkpointForPlanning(PROFILE_ID, VOLUME))
+    }
+
+    private fun withFixture(block: suspend (Fixture) -> Unit) = runBlocking {
+        val fixture = Fixture(InstrumentationRegistry.getInstrumentation().targetContext)
+        try {
+            fixture.initialize()
+            block(fixture)
         } finally {
             fixture.close()
         }
@@ -224,6 +297,16 @@ class InitialAdoptionInstrumentedTest {
                 mode = MappingModeValue.ALL_FILES,
             ),
         )
+        private val credentials = FakeCredentials(File(root, "key").apply { writeText("fake") })
+
+        suspend fun preview() = (coordinator.preview(PROFILE_ID, mappingInputs)
+            as InitialAdoptionResult.Success).value
+
+        suspend fun prepare(id: String) = (coordinator.prepareDurableConfirmation(id)
+            as InitialAdoptionResult.Success).value
+
+        fun executor() = BackupExecutor(context, configuration, store, credentials, KnownHostStore(context), volume)
+
         val coordinator = InitialAdoptionCoordinator(
             configuration = configuration,
             durableBackup = store,
@@ -239,7 +322,7 @@ class InitialAdoptionInstrumentedTest {
                 metadata = LocalMetadataLookup(store::localMetadata),
                 volumeRoot = volume,
             ),
-            credentials = FakeCredentials(File(root, "key").apply { writeText("fake") }),
+            credentials = credentials,
             knownHosts = KnownHostStore(context),
             rsync = rsync,
             clock = { 1_000L },
@@ -294,10 +377,9 @@ class InitialAdoptionInstrumentedTest {
 
     private class FakeRsync(private val failTransfer: Boolean) : AdoptionRsyncExecutor {
         var lastTransferFile: File? = null
+        var summary = AdoptionPreviewSummary(0L, 1L, 5L)
 
-        override fun preview(root: InitialRootFileList, ssh: StrictSshConfig) = result(
-            AdoptionPreviewSummary(0L, 1L, 5L),
-        )
+        override fun preview(root: InitialRootFileList, ssh: StrictSshConfig) = result(summary)
 
         override fun transfer(
             root: InitialRootFileList,
