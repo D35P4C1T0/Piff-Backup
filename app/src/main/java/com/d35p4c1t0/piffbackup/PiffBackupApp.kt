@@ -207,8 +207,9 @@ class PiffBackupApp : Application(), Configuration.Provider {
         DynamicColors.applyToActivitiesIfAvailable(this)
     }
 
-    private companion object {
+    internal companion object {
         const val WORK_MANAGER_JOB_ID_MIN = 42_000
-        const val WORK_MANAGER_JOB_ID_MAX = 42_999
+        // WorkManager checks max - min >= 1000, even with inclusive endpoints.
+        const val WORK_MANAGER_JOB_ID_MAX = WORK_MANAGER_JOB_ID_MIN + 1_000
     }
 }
