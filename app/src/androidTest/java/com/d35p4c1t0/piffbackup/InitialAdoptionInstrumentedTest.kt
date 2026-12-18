@@ -28,6 +28,7 @@ import com.d35p4c1t0.piffbackup.media.IncrementalFileListStore
 import com.d35p4c1t0.piffbackup.media.MediaAccessScope
 import com.d35p4c1t0.piffbackup.media.MediaGenerationWindow
 import com.d35p4c1t0.piffbackup.media.MediaKind
+import com.d35p4c1t0.piffbackup.media.MediaStoreCheckpoint
 import com.d35p4c1t0.piffbackup.media.MediaStoreRow
 import com.d35p4c1t0.piffbackup.media.MediaStoreSnapshot
 import com.d35p4c1t0.piffbackup.media.MediaStoreSource
@@ -197,6 +198,33 @@ class InitialAdoptionInstrumentedTest {
         } finally {
             fixture.close()
         }
+    }
+
+    @Test
+    fun checkpointWithoutRunHistoryStillRequiresContentComparison() = withFixture { fixture ->
+        fixture.configuration.replaceMappings(PROFILE_ID, fixture.mappingInputs)
+        fixture.store.establishCheckpoint(PROFILE_ID, MediaStoreCheckpoint(VOLUME, "v1", 5))
+        assertEquals(null, fixture.store.latestSuccessfulRun(PROFILE_ID))
+        val preview = fixture.preview()
+        assertTrue(preview.roots.all { it.files.comparison == RsyncComparisonPolicy.CONTENT })
+        val pending = fixture.prepare(preview.id)
+        assertTrue(BackupJobKind.isReconciliation(pending.job.id))
+        assertEquals(5L, pending.job.previousGeneration)
+    }
+
+    @Test
+    fun explicitPauseBeforeWorkerStartsPreventsTransferAndPreservesRetryBudget() = withFixture { fixture ->
+        val pending = fixture.prepare(fixture.preview().id)
+        val executor = fixture.executor()
+        val id = pending.job.id
+        executor.requestStop(id, explicitPause = true)
+        fixture.store.markJobPaused(id)
+        val paused = requireNotNull(fixture.store.pendingJob(id))
+        assertEquals(BackupExecutionResult.PAUSED, executor.execute(id))
+        assertEquals(paused, fixture.store.pendingJob(id))
+        assertEquals(0, paused.job.attempts)
+        assertTrue(File(paused.roots.single().fileListPath).exists())
+        assertEquals(null, fixture.store.checkpointForPlanning(PROFILE_ID, VOLUME))
     }
 
     @Test

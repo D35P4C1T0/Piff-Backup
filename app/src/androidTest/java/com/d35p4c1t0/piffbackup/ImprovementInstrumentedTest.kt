@@ -1,9 +1,14 @@
 package com.d35p4c1t0.piffbackup
 
 import android.database.sqlite.SQLiteDatabase
+import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.d35p4c1t0.piffbackup.adoption.InitialAdoptionPreview
 import com.d35p4c1t0.piffbackup.data.*
+import com.d35p4c1t0.piffbackup.media.MediaAccessScope
+import com.d35p4c1t0.piffbackup.media.MediaStoreSnapshot
+import com.d35p4c1t0.piffbackup.scheduling.BackupExecutionResult
 import com.d35p4c1t0.piffbackup.rsync.*
 import com.d35p4c1t0.piffbackup.settings.ConfigurationTransfer
 import kotlinx.coroutines.runBlocking
@@ -138,7 +143,7 @@ class ImprovementInstrumentedTest {
         assertFalse(result.timedOut)
     }
 
-    @Test fun homeToolsAndPreferencesRenderWithHonestCoverage(): Unit = runBlocking {
+    private fun withCompletedProfile(block: suspend (PiffBackupApp) -> Unit) = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val app = instrumentation.targetContext.applicationContext as PiffBackupApp
         app.awaitReady()
@@ -152,53 +157,129 @@ class ImprovementInstrumentedTest {
         app.durableBackupStore.completeInitialAdoption("ui-test-run","primary",profile.configurationRevision,
             com.d35p4c1t0.piffbackup.media.MediaStoreCheckpoint("external_primary","test",0),System.currentTimeMillis(),0,0,0)
         try {
-            androidx.test.core.app.ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-                fun view(id: Int) = androidx.test.espresso.Espresso.onView(androidx.test.espresso.matcher.ViewMatchers.withId(id))
-                fun reveal(id: Int) {
-                    scenario.onActivity { activity ->
-                        val scroll = activity.findViewById<androidx.core.widget.NestedScrollView>(R.id.main_scroll)
-                        val target = activity.findViewById<android.view.View>(id)
-                        val rect = android.graphics.Rect()
-                        target.getDrawingRect(rect)
-                        scroll.offsetDescendantRectToMyCoords(target, rect)
-                        scroll.scrollTo(0, rect.top - scroll.paddingTop)
-                    }
-                    instrumentation.waitForIdleSync()
-                }
-                view(R.id.home_status_title).check(androidx.test.espresso.assertion.ViewAssertions.matches(
-                    androidx.test.espresso.matcher.ViewMatchers.withText(R.string.everything_backed_up)))
-                instrumentation.uiAutomation.takeScreenshot()?.let { bitmap -> File(app.cacheDir,"home-review.png").outputStream().use { output ->
-                    bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,output)
-                }; bitmap.recycle() }
-                reveal(R.id.home_tools_button)
-                view(R.id.home_tools_button).perform(androidx.test.espresso.action.ViewActions.click())
-                androidx.test.espresso.Espresso.onData(org.hamcrest.Matchers.equalTo(instrumentation.targetContext.getString(R.string.encrypted_archives)))
-                    .inAdapterView(androidx.test.espresso.matcher.ViewMatchers.withId(androidx.appcompat.R.id.select_dialog_listview))
-                    .check(androidx.test.espresso.assertion.ViewAssertions.matches(androidx.test.espresso.matcher.ViewMatchers.isDisplayed()))
-                view(android.R.id.button2).perform(androidx.test.espresso.action.ViewActions.click())
-                reveal(R.id.home_settings_button)
-                view(R.id.home_settings_button).perform(androidx.test.espresso.action.ViewActions.click())
-                app.durableBackupStore.recordCheck("primary")
-                instrumentation.waitForIdleSync()
-                scenario.onActivity { activity ->
-                    assertEquals(android.view.View.VISIBLE, activity.findViewById<android.view.View>(R.id.settings_group).visibility)
-                }
-                instrumentation.uiAutomation.takeScreenshot()?.let { bitmap -> File(app.cacheDir,"settings-review.png").outputStream().use { output ->
-                    bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,output)
-                }; bitmap.recycle() }
-                reveal(R.id.backup_constraints_button)
-                view(R.id.backup_constraints_button).perform(androidx.test.espresso.action.ViewActions.click())
-                androidx.test.espresso.Espresso.onView(androidx.test.espresso.matcher.ViewMatchers.withText(R.string.daily_backup))
-                    .check(androidx.test.espresso.assertion.ViewAssertions.matches(androidx.test.espresso.matcher.ViewMatchers.isDisplayed()))
-                instrumentation.uiAutomation.takeScreenshot()?.let { bitmap -> File(app.cacheDir,"preferences-review.png").outputStream().use { output ->
-                    bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,output)
-                }; bitmap.recycle() }
-                view(android.R.id.button2).perform(androidx.test.espresso.action.ViewActions.click())
-                view(R.id.main_scroll).perform(androidx.test.espresso.action.ViewActions.swipeUp())
-                view(R.id.settings_change_connection_button).check(androidx.test.espresso.assertion.ViewAssertions.matches(
-                    androidx.test.espresso.matcher.ViewMatchers.isDisplayed()))
-            }
+            block(app)
         } finally { app.database.dao().deleteProfile("primary"); folder.delete() }
+    }
+
+    @Test fun lateWorkerCannotReviveFailedOrDiscardedOperations() = withCompletedProfile { app ->
+        val dao = app.database.dao()
+        val operation = RemoteOperationEntity("operation-test", "primary", null, "RESTORE",
+            "Backups/Documents", null, "RUNNING", 10L, null, 0, 0, null)
+        dao.saveOperation(operation)
+        dao.recoverOperations()
+        assertEquals("PAUSED", dao.operation(operation.id)?.status)
+        app.remoteOperations.discard(operation.id)
+        app.remoteOperations.clearStop(operation.id)
+        val discarded = requireNotNull(dao.operation(operation.id))
+        assertEquals("SUPERSEDED", discarded.status)
+        for (terminal in listOf(discarded, discarded.copy(status = "FAILED", errorCode = "SOURCE_CHANGED"))) {
+            dao.saveOperation(terminal)
+            assertEquals(BackupExecutionResult.FAILED, app.executeJob(terminal.id) {})
+            assertEquals(terminal, dao.operation(terminal.id))
+        }
+    }
+
+    @Test fun normalPreviewSurvivesRecreationWithAndWithoutUploads() = withCompletedProfile { app ->
+        val coordinator = app.initialAdoptionCoordinator
+        // Seed the in-memory result of a remote dry run without an SSH connection.
+        val current = coordinator.javaClass.getDeclaredField("currentPreview").apply { isAccessible = true }
+        val preview = InitialAdoptionPreview("review", "primary",
+            requireNotNull(app.configurationStore.profile("primary")).configurationRevision,
+            MediaStoreSnapshot("external_primary", "test", 0L, accessScope = MediaAccessScope.FULL),
+            emptyList(), AdoptionPreviewSummary(0, 1, 5), 1L)
+        try {
+            current.set(coordinator, preview)
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                fun checkTitle(expected: Int) {
+                    androidx.test.espresso.Espresso.onView(androidx.test.espresso.matcher.ViewMatchers.withId(R.id.home_status_title))
+                        .check(androidx.test.espresso.assertion.ViewAssertions.matches(
+                            androidx.test.espresso.matcher.ViewMatchers.withText(expected)))
+                }
+                checkTitle(R.string.new_items_ready)
+                scenario.recreate()
+                checkTitle(R.string.new_items_ready)
+                current.set(coordinator, preview.copy(summary = AdoptionPreviewSummary(1, 0, 0)))
+                scenario.recreate()
+                checkTitle(R.string.everything_backed_up)
+            }
+        } finally {
+            coordinator.discardPreview()
+        }
+    }
+
+    @Test fun pendingArchiveRestoreSurvivesRecreationWhilePickingDestination() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val path = "Backups/Encrypted/snapshot.pba"
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                // Simulate a pending document picker without opening the system file browser.
+                val field = MainActivity::class.java.getDeclaredField("toolsController").apply { isAccessible = true }
+                val tools = field.get(activity) as com.d35p4c1t0.piffbackup.ui.BackupToolsController
+                tools.restoreState(android.os.Bundle().apply {
+                    putString("tools-restore-path", path)
+                    putBoolean("tools-restore-file", true)
+                    putBoolean("tools-restore-archive", true)
+                })
+            }
+            scenario.recreate()
+            scenario.onActivity { activity ->
+                val state = android.os.Bundle()
+                instrumentation.callActivityOnSaveInstanceState(activity, state)
+                assertEquals(path, state.getString("tools-restore-path"))
+                assertTrue(state.getBoolean("tools-restore-file"))
+                assertTrue(state.getBoolean("tools-restore-archive"))
+            }
+        }
+    }
+
+    @Test fun homeToolsAndPreferencesRenderWithHonestCoverage() = withCompletedProfile { app ->
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        androidx.test.core.app.ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            fun view(id: Int) = androidx.test.espresso.Espresso.onView(androidx.test.espresso.matcher.ViewMatchers.withId(id))
+            fun reveal(id: Int) {
+                scenario.onActivity { activity ->
+                    val scroll = activity.findViewById<androidx.core.widget.NestedScrollView>(R.id.main_scroll)
+                    val target = activity.findViewById<android.view.View>(id)
+                    val rect = android.graphics.Rect()
+                    target.getDrawingRect(rect)
+                    scroll.offsetDescendantRectToMyCoords(target, rect)
+                    scroll.scrollTo(0, rect.top - scroll.paddingTop)
+                }
+                instrumentation.waitForIdleSync()
+            }
+            view(R.id.home_status_title).check(androidx.test.espresso.assertion.ViewAssertions.matches(
+                androidx.test.espresso.matcher.ViewMatchers.withText(R.string.everything_backed_up)))
+            instrumentation.uiAutomation.takeScreenshot()?.let { bitmap -> File(app.cacheDir,"home-review.png").outputStream().use { output ->
+                bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,output)
+            }; bitmap.recycle() }
+            reveal(R.id.home_tools_button)
+            view(R.id.home_tools_button).perform(androidx.test.espresso.action.ViewActions.click())
+            androidx.test.espresso.Espresso.onData(org.hamcrest.Matchers.equalTo(instrumentation.targetContext.getString(R.string.encrypted_archives)))
+                .inAdapterView(androidx.test.espresso.matcher.ViewMatchers.withId(androidx.appcompat.R.id.select_dialog_listview))
+                .check(androidx.test.espresso.assertion.ViewAssertions.matches(androidx.test.espresso.matcher.ViewMatchers.isDisplayed()))
+            view(android.R.id.button2).perform(androidx.test.espresso.action.ViewActions.click())
+            reveal(R.id.home_settings_button)
+            view(R.id.home_settings_button).perform(androidx.test.espresso.action.ViewActions.click())
+            app.durableBackupStore.recordCheck("primary")
+            instrumentation.waitForIdleSync()
+            scenario.onActivity { activity ->
+                assertEquals(android.view.View.VISIBLE, activity.findViewById<android.view.View>(R.id.settings_group).visibility)
+            }
+            instrumentation.uiAutomation.takeScreenshot()?.let { bitmap -> File(app.cacheDir,"settings-review.png").outputStream().use { output ->
+                bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,output)
+            }; bitmap.recycle() }
+            reveal(R.id.backup_constraints_button)
+            view(R.id.backup_constraints_button).perform(androidx.test.espresso.action.ViewActions.click())
+            androidx.test.espresso.Espresso.onView(androidx.test.espresso.matcher.ViewMatchers.withText(R.string.daily_backup))
+                .check(androidx.test.espresso.assertion.ViewAssertions.matches(androidx.test.espresso.matcher.ViewMatchers.isDisplayed()))
+            instrumentation.uiAutomation.takeScreenshot()?.let { bitmap -> File(app.cacheDir,"preferences-review.png").outputStream().use { output ->
+                bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,output)
+            }; bitmap.recycle() }
+            view(android.R.id.button2).perform(androidx.test.espresso.action.ViewActions.click())
+            view(R.id.main_scroll).perform(androidx.test.espresso.action.ViewActions.swipeUp())
+            view(R.id.settings_change_connection_button).check(androidx.test.espresso.assertion.ViewAssertions.matches(
+                androidx.test.espresso.matcher.ViewMatchers.isDisplayed()))
+        }
     }
 
     @Test fun configurationExportContainsNoSecretsAndImportRequiresEnrollment() {

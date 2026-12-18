@@ -112,6 +112,8 @@ Build and verify the Android project with:
 ./gradlew testDebugUnitTest lintDebug assembleDebug
 ```
 
+See the [regression test index](docs/REGRESSION_TESTS.md) for device tests and historical failure cases.
+
 Create the optimized release artifact with:
 
 ```bash

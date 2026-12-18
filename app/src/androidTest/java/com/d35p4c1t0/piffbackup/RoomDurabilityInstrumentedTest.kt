@@ -36,6 +36,24 @@ import java.io.File
 @RunWith(AndroidJUnit4::class)
 class RoomDurabilityInstrumentedTest {
     @Test
+    fun checkingAndVerifyingOneFolderCannotClaimUploadsOrWholeProfileVerification() = withFixture { fixture ->
+        fixture.store.recordCheck(PROFILE_ID)
+        val checked = requireNotNull(fixture.store.health(PROFILE_ID)?.lastCheckedAtEpochMillis)
+        fixture.store.recordVerification(PROFILE_ID, "VERIFY_SAMPLE", MAPPING_CAMERA)
+        fixture.reopenDatabase()
+        val health = requireNotNull(fixture.store.health(PROFILE_ID))
+        assertEquals(checked, health.lastCheckedAtEpochMillis)
+        assertTrue(requireNotNull(health.lastVerifiedAtEpochMillis) > checked)
+        assertEquals("VERIFY_SAMPLE", health.verificationScope)
+        val dao = fixture.database.dao()
+        assertEquals(health.lastVerifiedAtEpochMillis, dao.folderHealth(MAPPING_CAMERA)?.lastVerifiedAtEpochMillis)
+        assertNull(dao.folderHealth(MAPPING_MOVIES)?.lastVerifiedAtEpochMillis)
+        assertEquals(checked, dao.folderHealth(MAPPING_MOVIES)?.lastCheckedAtEpochMillis)
+        assertNull(fixture.store.latestSuccessfulRun(PROFILE_ID))
+        assertEquals(10L, fixture.store.checkpointForPlanning(PROFILE_ID, VOLUME)?.successfulGeneration)
+    }
+
+    @Test
     fun manualBackupCanStartPauseAndResumeAfterReopen() = withFixture { fixture ->
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as PiffBackupApp
         app.awaitReady()

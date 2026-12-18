@@ -88,6 +88,19 @@ class AllFilesMetadataInstrumentedTest {
 
             assertTrue(store.localMetadata("documents", listOf("a.txt", "folder/b.txt")).isEmpty())
             store.markRootRunning(pending.job.id, "documents")
+            // Simulate damage after validation, while the transfer is running.
+            val metadataFile = File(snapshots.path(fileList.path))
+            val original = metadataFile.readBytes()
+            metadataFile.appendBytes(byteArrayOf(1))
+            val damaged = runCatching {
+                store.recordRootOutcome(pending.job.id, "documents", RootExecutionOutcome.SUCCESS, 1, 12, 0)
+            }
+            assertTrue(damaged.isFailure)
+            assertTrue(store.localMetadata("documents", listOf("a.txt", "folder/b.txt")).isEmpty())
+            assertEquals(PendingJobStatusValue.RUNNING, store.pendingJob(pending.job.id)?.job?.status)
+            assertTrue(store.history("profile").isEmpty())
+            metadataFile.writeBytes(original)
+
             val completed = store.recordRootOutcome(
                 pending.job.id,
                 "documents",
